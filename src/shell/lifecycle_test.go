@@ -46,14 +46,15 @@ func TestWriteNeverBlocks(t *testing.T) {
 			t.Fatalf("Write: %v", err)
 		}
 	}
-	if el := time.Since(start); el > 50*time.Millisecond {
+	// A real block lasts until Close; the slack only absorbs scheduler noise.
+	if el := time.Since(start); el > 500*time.Millisecond {
 		t.Fatalf("Write blocked for %v", el)
 	}
 	start = time.Now()
 	if err := p.Resize(100, 30, 800, 600); err != nil {
 		t.Fatalf("Resize: %v", err)
 	}
-	if el := time.Since(start); el > 50*time.Millisecond {
+	if el := time.Since(start); el > 500*time.Millisecond {
 		t.Fatalf("Resize blocked behind a stuck write for %v", el)
 	}
 	p.Close()
@@ -66,7 +67,7 @@ func TestWriteNeverBlocks(t *testing.T) {
 
 // Queued writes arrive in order at the child.
 func TestWriteOrderPreserved(t *testing.T) {
-	p := startCmd(t, "sh", "-c", "stty raw -echo; echo READY; head -c 6000 >/dev/null; read l; echo GOT:$l")
+	p := startCmd(t, "sh", "-c", "stty raw -echo; echo READY; dd bs=1 count=6000 >/dev/null 2>&1; read l; echo GOT:$l")
 	var mu sync.Mutex
 	var out bytes.Buffer
 	go func() {
@@ -191,7 +192,11 @@ func TestWaitReapedReturnsAfterClose(t *testing.T) {
 // (shell.home beats a HOME in [shell.env]) as both $HOME and the start
 // directory, and the build version.
 func TestSessionEnvFromSettings(t *testing.T) {
-	home := t.TempDir()
+	// Resolve symlinks (macOS /var -> /private/var) so $(pwd) matches.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	alt := filepath.Join(home, "alt")
