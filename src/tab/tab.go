@@ -66,11 +66,14 @@ type Pane struct {
 	// Fingerprint follows RavenLinux's sudo fingerprint prompt in this pane's
 	// output, for the modal the app draws over it.
 	Fingerprint *fingerprint.Watcher
-	pty         *shell.PtySession
-	id          int
-	exited      bool
-	exitedMu    sync.Mutex
-	readerMu    sync.Mutex
+	// Line is the command line being typed here. It belongs to the pane, so
+	// switching panes or tabs never carries half-typed text elsewhere.
+	Line     LineTracker
+	pty      *shell.PtySession
+	id       int
+	exited   bool
+	exitedMu sync.Mutex
+	readerMu sync.Mutex
 	// respDone stops the query-reply drain goroutine on Close.
 	respDone  chan struct{}
 	closeOnce sync.Once

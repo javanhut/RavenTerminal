@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"github.com/javanhut/RavenTerminal/src/aipanel"
 	"github.com/javanhut/RavenTerminal/src/assets/fonts"
+	"github.com/javanhut/RavenTerminal/src/commands"
 	"github.com/javanhut/RavenTerminal/src/config"
 	"github.com/javanhut/RavenTerminal/src/grid"
 	"github.com/javanhut/RavenTerminal/src/menu"
@@ -1008,8 +1009,11 @@ func (r *Renderer) renderSearchPanel(panel *searchpanel.Panel, width, height int
 			r.drawInputCursor(layout.ContentX+8, inputTextY, proj)
 		}
 	} else {
+		if inputActive && panel.QuerySelected {
+			r.drawInputSelection(layout.ContentX+8, inputTextY, layout.LineHeight, textCells(inputText), proj)
+		}
 		r.drawText(layout.ContentX+8, inputTextY, inputText, r.theme.Foreground, proj)
-		if inputActive {
+		if inputActive && !panel.QuerySelected {
 			r.drawInputCursor(layout.ContentX+8+float32(textCells(inputText))*r.cellWidth, inputTextY, proj)
 		}
 	}
@@ -1023,6 +1027,9 @@ func (r *Renderer) renderSearchPanel(panel *searchpanel.Panel, width, height int
 			cur = panel.FindMatch + 1
 		}
 		status = fmt.Sprintf("find: %s (%d/%d)", panel.FindQuery, cur, len(matches))
+		if panel.Focused && panel.FindSelected && maxChars > 6 {
+			r.drawInputSelection(layout.ContentX+6*r.cellWidth, layout.StatusY, layout.LineHeight, min(maxChars-6, textCells(panel.FindQuery)), proj)
+		}
 	} else if panel.Loading {
 		if status == "" {
 			status = "Loading..."
@@ -1104,6 +1111,10 @@ func (r *Renderer) renderSearchPanel(panel *searchpanel.Panel, width, height int
 	r.drawText(layout.ContentX, layout.FooterY, footerText, r.theme.ui().DimText, proj)
 }
 
+func (r *Renderer) drawInputSelection(x, y, h float32, cells int, proj [16]float32) {
+	r.drawRect(x, y-h*0.75, float32(max(cells, 1))*r.cellWidth, h, withAlpha(r.theme.Selection, 0.45), proj)
+}
+
 func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [16]float32) {
 	layout := panel.Layout(width, height, r.cellWidth, r.cellHeight)
 
@@ -1111,13 +1122,21 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 
 	maxChars := max(int(layout.ContentWidth/r.cellWidth)-2, 10)
 
-	r.drawText(layout.ContentX, layout.HeaderY, "AI Chat", r.theme.TabActive, proj)
-	if model := panel.LoadedModel; model != "" {
-		avail := maxChars - len("AI Chat") - 2
-		if avail > 3 {
-			r.drawTextRight(layout.ContentX+layout.ContentWidth, layout.HeaderY,
-				truncateToCells(model, avail), r.theme.ui().FaintText, proj)
+	drawButton := func(b aipanel.Button, label string, enabled bool) {
+		color := r.theme.TabActive
+		if !enabled {
+			color = r.theme.ui().FaintText
 		}
+		r.drawRoundedRect(b.X, b.Y, b.W, b.H, 5, withAlpha(color, 0.16), proj)
+		label = truncateToCells(label, int(b.W/r.cellWidth))
+		r.drawText(b.X+(b.W-float32(textCells(label))*r.cellWidth)/2, b.Y+b.H*0.75, label, color, proj)
+	}
+	drawButton(layout.NewChat, "New chat", true)
+	drawButton(layout.Send, "Send", panel.CanSend())
+	headerCells := int((layout.NewChat.X-layout.ContentX)/r.cellWidth) - 1
+	r.drawText(layout.ContentX, layout.HeaderY, truncateToCells("AI Chat", headerCells), r.theme.TabActive, proj)
+	if avail := headerCells - len("AI Chat") - 1; avail > 3 && panel.LoadedModel != "" {
+		r.drawTextRight(layout.NewChat.X-r.cellWidth, layout.HeaderY, truncateToCells(panel.LoadedModel, avail), r.theme.ui().FaintText, proj)
 	}
 
 	// Errors and one-off notices render in the status slot under the header;
@@ -1136,7 +1155,7 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 
 	// Wrap input text for multiline display
 	inputLines := panel.WrapInput(maxChars - 2)
-	panel.EnsureInputCursorVisible(layout.InputLines)
+	panel.InputScroll = min(panel.InputScroll, max(len(inputLines)-layout.InputLines, 0))
 
 	// Draw visible input lines
 	inputY := layout.InputBoxY + layout.LineHeight*0.75
@@ -1151,9 +1170,12 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 	} else {
 		for i := 0; i < visibleInputLines && inputStartLine+i < len(inputLines); i++ {
 			lineText := inputLines[inputStartLine+i]
+			if panel.Focused && panel.InputSelected {
+				r.drawInputSelection(layout.ContentX+8, inputY, layout.LineHeight, textCells(lineText), proj)
+			}
 			r.drawText(layout.ContentX+8, inputY, lineText, r.theme.Foreground, proj)
 			// Caret after the last line's text
-			if panel.Focused && inputStartLine+i == len(inputLines)-1 {
+			if panel.Focused && !panel.InputSelected && inputStartLine+i == len(inputLines)-1 {
 				r.drawInputCursor(layout.ContentX+8+float32(textCells(lineText))*r.cellWidth, inputY, proj)
 			}
 			inputY += layout.LineHeight
@@ -1186,13 +1208,17 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 	}
 
 	if len(lines) == 0 {
-		r.drawText(layout.ContentX, layout.MessagesStart,
-			truncateToCells("Ask a question to begin.", maxChars), r.theme.ui().DimText, proj)
-		r.drawText(layout.ContentX, layout.MessagesStart+layout.LineHeight,
-			fitToCells(maxChars,
-				"Enter sends, Shift+Enter adds a newline.",
-				"Enter sends, Shift+Enter: newline.",
-				"Enter sends."), r.theme.ui().FaintText, proj)
+		if layout.VisibleLines > 0 {
+			r.drawText(layout.ContentX, layout.MessagesStart,
+				truncateToCells("Ask a question to begin.", maxChars), r.theme.ui().DimText, proj)
+		}
+		if layout.VisibleLines > 1 {
+			r.drawText(layout.ContentX, layout.MessagesStart+layout.LineHeight,
+				fitToCells(maxChars,
+					"Enter sends, Shift+Enter adds a newline.",
+					"Enter sends, Shift+Enter: newline.",
+					"Enter sends."), r.theme.ui().FaintText, proj)
+		}
 	} else {
 		visibleLines := layout.VisibleLines
 		totalLines := len(lines)
@@ -1233,6 +1259,14 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 			lineIdx := startLine + i
 			line := lines[lineIdx]
 
+			// Keep block backgrounds in the same coordinate system as drag selection.
+			if line.Role == "user" || line.Role == "assistant" {
+				tint := withAlpha(r.theme.Foreground, 0.045)
+				if line.Role == "user" {
+					tint = withAlpha(r.theme.TabActive, 0.13)
+				}
+				r.drawRect(layout.ContentX-6, lineY-layout.LineHeight*0.75, layout.ContentWidth+12, layout.LineHeight, tint, proj)
+			}
 			// Draw selection highlight
 			if panel.SelectionActive && lineIdx >= selStart && lineIdx <= selEnd {
 				selColor := [4]float32{r.theme.Selection[0], r.theme.Selection[1], r.theme.Selection[2], 0.3}
@@ -1245,6 +1279,8 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 				switch line.Role {
 				case "user":
 					barColor = withAlpha(r.theme.TabActive, 0.9)
+				case "assistant":
+					barColor = withAlpha(ui.Code, 0.75)
 				case "error":
 					barColor = r.theme.ui().ErrorText
 				case "thinking":
@@ -1255,7 +1291,12 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 
 			if strings.TrimSpace(line.Text) != "" {
 				color := r.theme.Foreground
-				if line.IsThinking {
+				if line.IsRoleLabel {
+					color = ui.Code
+					if line.Role == "user" {
+						color = r.theme.TabActive
+					}
+				} else if line.IsThinking {
 					// Thinking content uses purple/dim colors
 					if line.IsHeader {
 						color = thinkingHeaderColor
@@ -1294,15 +1335,16 @@ func (r *Renderer) renderAIPanel(panel *aipanel.Panel, width, height int, proj [
 			totalLines, visibleLines, panel.Scroll, proj)
 	}
 
+	footerCells := int((layout.Send.X-layout.ContentX)/r.cellWidth) - 1
 	var footerText string
 	if !panel.Focused {
-		footerText = fitToCells(maxChars, panelFocusChord()+": focus panel", "Focus: "+panelFocusChord())
+		footerText = fitToCells(footerCells, panelFocusChord()+": focus panel", "Focus: "+panelFocusChord())
 	} else {
 		full := "Enter: send | Shift+Enter: newline | " + panelCopyChord() + ": copy"
 		if aipanel.HasThinkingContent(panel.Messages) {
 			full += " | Ctrl+T: thinking"
 		}
-		footerText = fitToCells(maxChars, full,
+		footerText = fitToCells(footerCells, full,
 			"Enter: send | Shift+Enter: newline | "+panelCopyChord()+": copy",
 			"Enter: send | Shift+Enter: newline",
 			"Enter sends")
@@ -1759,128 +1801,11 @@ func (r *Renderer) getHelpSections() []helpSection {
 }
 
 func buildHelpSections() []helpSection {
-	// Platform-aware modifier labels. The Super (Cmd) layer is identical on
-	// every platform; Linux shows its conventional Ctrl+Shift chords with
-	// the Super alias where the letters differ.
-	isMac := runtime.GOOS == "darwin"
-	mod := "Ctrl+Shift"
-	exitKey := "Ctrl+Q"
-	pasteKey := "Super+V / Ctrl+Shift+P"
-	splitV := "Super+D / Ctrl+Shift+V"
-	splitH := "Super+Shift+D / Ctrl+Shift+H"
-	nextTab := "Ctrl+Tab / Super+Shift+]"
-	prevTab := "Ctrl+Shift+Tab / Super+Shift+["
-	cyclePanes := "Super+Shift+Tab"
-	// Find stays on the Super layer on Linux too: Ctrl+Shift+F is already the
-	// web-search panel there, so there is no Ctrl+Shift chord left for it.
-	findKey := "Super+Shift+F"
-	if isMac {
-		mod = "Cmd"
-		exitKey = "Cmd+Q"
-		pasteKey = "Cmd+V"
-		splitV = "Cmd+D"
-		splitH = "Cmd+Shift+D"
-		nextTab = "Cmd+Shift+]"
-		prevTab = "Cmd+Shift+["
-		cyclePanes = "Cmd+Shift+Tab"
-		findKey = "Cmd+Shift+F"
+	var sections []helpSection
+	for _, section := range commands.HelpSections() {
+		sections = append(sections, helpSection{section.Title, section.Bindings})
 	}
-
-	return []helpSection{
-		{
-			title: "General",
-			bindings: [][2]string{
-				{exitKey, "Exit terminal"},
-				{mod + "+C", "Copy visible screen"},
-				{pasteKey, "Paste clipboard"},
-				{"Shift+Enter", "Toggle fullscreen"},
-				{mod + "+K", "Show/hide help"},
-				{mod + "+S", "Open settings"},
-				{mod + "+F", "Toggle web search"},
-				{findKey, "Find in scrollback"},
-				{mod + "+A", "Toggle AI chat"},
-				{mod + "++", "Zoom in"},
-				{mod + "+-", "Zoom out"},
-				{mod + "+0", "Reset zoom"},
-			},
-		},
-		{
-			title: "Tab Management",
-			bindings: [][2]string{
-				{mod + "+T", "New tab"},
-				{mod + "+X", "Close current tab"},
-				{mod + "+1..9", "Jump to tab N"},
-				{nextTab, "Next tab"},
-				{prevTab, "Previous tab"},
-				{"Drag chip", "Reorder tabs"},
-				{"Drag chip right", "Tear tab into a new window"},
-			},
-		},
-		{
-			title: "Split Panes",
-			bindings: [][2]string{
-				{splitV, "Split vertical"},
-				{splitH, "Split horizontal"},
-				{mod + "+W", "Close pane"},
-				{cyclePanes, "Cycle panes"},
-				{mod + "+]", "Next pane"},
-				{mod + "+[", "Previous pane"},
-				{mod + "+[ or ]", "Cycle overlay panel (when open)"},
-				{"Ctrl+R", "Toggle resize mode"},
-				{"Arrow Keys", "Resize active pane"},
-			},
-		},
-		{
-			title: "Web Search / AI Chat",
-			bindings: [][2]string{
-				{"Enter", "Search / open result / send message"},
-				{"Shift+Enter", "Newline in AI message"},
-				{"Up/Down", "Select result, history, or scroll"},
-				{"Ctrl+O", "Open result in browser"},
-				{"Ctrl+Shift+R", "Toggle reader proxy"},
-				{"Ctrl+T", "Expand/collapse AI thinking"},
-				{"Ctrl+U", "Clear input"},
-				{"Esc", "Back / close panel"},
-			},
-		},
-		{
-			title: "Scrolling",
-			bindings: [][2]string{
-				{"Mouse Wheel", "Scroll 3 lines"},
-				{"Shift+Up", "Scroll up 1 line"},
-				{"Shift+Down", "Scroll down 1 line"},
-				{"Shift+PageUp", "Scroll up 5 lines"},
-				{"Shift+PageDown", "Scroll down 5 lines"},
-			},
-		},
-		{
-			title: "Text Navigation",
-			bindings: [][2]string{
-				{"Home", "Beginning of line"},
-				{"End", "End of line"},
-				{"PageUp", "Page up"},
-				{"PageDown", "Page down"},
-				{"Insert", "Toggle insert mode"},
-				{"Delete", "Delete character"},
-			},
-		},
-		{
-			title: "Modifier Keys",
-			bindings: [][2]string{
-				{"Ctrl+letter", "Control character"},
-				{"Alt+letter", "ESC + letter"},
-				{"Ctrl+D", "End of input"},
-				{"Ctrl+Z", "Suspend process"},
-				{"Ctrl+L", "Clear screen"},
-			},
-		},
-		{
-			title: "Function Keys",
-			bindings: [][2]string{
-				{"F1-F12", "Passed to app"},
-			},
-		},
-	}
+	return sections
 }
 
 // getTotalHelpLines calculates total lines needed for help content
@@ -2361,8 +2286,11 @@ func (r *Renderer) renderMenu(m *menu.Menu, width, height int, proj [16]float32)
 					col = caretCol
 				}
 				vis, visCol := inputWindow([]rune(line), col, maxInputChars)
+				if m.InputSelected {
+					r.drawInputSelection(textX, lineY, lineHeight, textCells(string(vis)), proj)
+				}
 				r.drawText(textX, lineY, string(vis), r.theme.TabActive, proj)
-				if start+i == caretLine {
+				if start+i == caretLine && !m.InputSelected {
 					r.drawInputCaret(textX, lineY, visCol, proj)
 				}
 				lineY += lineHeight
@@ -2379,8 +2307,13 @@ func (r *Renderer) renderMenu(m *menu.Menu, width, height int, proj [16]float32)
 
 			baselineY := inputBoxY + lineHeight*0.75
 			vis, visCol := inputWindow([]rune(inputText), caretCol, maxInputChars)
+			if m.InputSelected {
+				r.drawInputSelection(textX, baselineY, lineHeight, textCells(string(vis)), proj)
+			}
 			r.drawText(textX, baselineY, string(vis), r.theme.TabActive, proj)
-			r.drawInputCaret(textX, baselineY, visCol, proj)
+			if !m.InputSelected {
+				r.drawInputCaret(textX, baselineY, visCol, proj)
+			}
 		}
 	}
 
@@ -3450,7 +3383,7 @@ func (r *Renderer) DrawToast(message string, width, height int) {
 // of the window showing the query and a match counter. It is drawn on the left
 // so it does not collide with the toast, which occupies the bottom-right.
 // status is the right-aligned counter text (e.g. "3/17" or "no matches").
-func (r *Renderer) DrawFindBar(query, status string, width, height int) {
+func (r *Renderer) DrawFindBar(query, status string, selected bool, width, height int) {
 	proj := orthoMatrix(0, float32(width), float32(height), 0, -1, 1)
 
 	paddingX := r.cellWidth * 0.8
@@ -3460,8 +3393,12 @@ func (r *Renderer) DrawFindBar(query, status string, width, height int) {
 
 	// A block cursor after the query marks the bar as the input focus; without
 	// it an empty prompt looks inert.
+	query = truncateHeadToCells(query, max(1, int((float32(width)-2*margin-2*paddingX)/r.cellWidth)-textCells(status)-9))
 	text := "find: " + query + "█"
-	boxW := float32(len([]rune(text))+len([]rune(status))+2)*r.cellWidth + paddingX*2
+	if selected {
+		text = "find: " + query + " "
+	}
+	boxW := float32(textCells(text)+textCells(status)+2)*r.cellWidth + paddingX*2
 	if maxW := float32(width) - margin*2; boxW > maxW {
 		boxW = maxW
 	}
@@ -3474,6 +3411,9 @@ func (r *Renderer) DrawFindBar(query, status string, width, height int) {
 	r.drawRect(x, y, 3, boxH, r.theme.TabActive, proj)
 
 	baseline := y + boxH - paddingY
+	if selected {
+		r.drawInputSelection(x+paddingX+6*r.cellWidth, baseline, boxH, textCells(query), proj)
+	}
 	r.drawText(x+paddingX, baseline, text, r.theme.Foreground, proj)
 	if status != "" {
 		statusX := x + boxW - paddingX - float32(len([]rune(status)))*r.cellWidth

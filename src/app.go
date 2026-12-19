@@ -44,7 +44,6 @@ type App struct {
 	lastInput      time.Time
 	windowFocused  bool
 	blinkInterval  time.Duration
-	lineBuf        *lineBuffer
 	showHelp       bool
 	resizeMode     bool
 	selection      *mouseSelection
@@ -188,7 +187,6 @@ func newAppWith(tabsFor func(cols, rows uint16) (*tab.TabManager, error)) (*App,
 		lastInput:     time.Now(),
 		windowFocused: true,
 		blinkInterval: 530 * time.Millisecond,
-		lineBuf:       &lineBuffer{},
 		selection:     &mouseSelection{},
 		// lastCol/lastRow start at -1 so the first motion event — including one
 		// over cell (0,0) — is never throttled as "same cell".
@@ -911,7 +909,7 @@ func (a *App) renderFrame(now time.Time) {
 			a.renderer.RenderWithHelpAndPanels(a.tabManager, width, height, drawCursor, a.showHelp, a.searchPanel, a.aiPanel)
 		}
 		if a.find.open {
-			a.renderer.DrawFindBar(a.find.query, a.findStatus(), width, height)
+			a.renderer.DrawFindBar(a.find.query, a.findStatus(), a.find.selected, width, height)
 		}
 		if toastVisible {
 			a.renderer.DrawToast(a.toast.message, width, height)

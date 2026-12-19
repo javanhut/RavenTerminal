@@ -49,6 +49,9 @@ type styleEntry struct {
 // default style), so retain/release/resolve are array derefs, not map lookups.
 // byStyle is only hit on intern.
 type styleSet struct {
+	// The common ANSI colors cycle frequently. A hint never owns a
+	// reference and must be validated because IDs are recycled.
+	ansi    [16]StyleID
 	byStyle map[Style]StyleID
 	entries []*styleEntry // indexed by StyleID; nil slot = freed/unused id
 	free    []StyleID     // recycled ids
@@ -68,6 +71,14 @@ func newStyleSet() *styleSet {
 func (s *styleSet) intern(st Style) StyleID {
 	if st == defaultStyle {
 		return 0
+	}
+	if st.Fg.Type == ColorIndexed && st.Fg.Index < 16 {
+		if id := s.ansi[st.Fg.Index]; id != 0 {
+			if e := s.entries[id]; e != nil && e.style == st {
+				e.refs++
+				return id
+			}
+		}
 	}
 	if id, ok := s.byStyle[st]; ok {
 		s.entries[id].refs++
@@ -90,6 +101,9 @@ func (s *styleSet) intern(st Style) StyleID {
 	}
 	s.byStyle[st] = id
 	s.entries[id] = &styleEntry{style: st, refs: 1}
+	if st.Fg.Type == ColorIndexed && st.Fg.Index < 16 {
+		s.ansi[st.Fg.Index] = id
+	}
 	return id
 }
 
@@ -320,7 +334,7 @@ func (g *Grid) putCell(idx int, c Cell) {
 		Link:     c.Link,
 	}
 	g.styles.release(old)
-	g.rows[idx/g.Cols].flags |= RowDirty
+	g.rows[idx/g.Cols].touch(idx%g.Cols + 1)
 }
 
 // putCellStyled writes a cell whose style has already been interned by the
@@ -332,7 +346,7 @@ func (g *Grid) putCellStyled(idx int, char rune, id StyleID, width uint8, link u
 	old := p.Style
 	*p = storedCell{Style: id, Char: char, Width: width, Link: link}
 	g.styles.release(old)
-	g.rows[idx/g.Cols].flags |= RowDirty
+	g.rows[idx/g.Cols].touch(idx%g.Cols + 1)
 }
 
 // putCellStyledRow is putCellStyled with the row pointer and column already
@@ -346,7 +360,7 @@ func (g *Grid) putCellStyledRow(row *Row, col int, char rune, id StyleID, width 
 	old := p.Style
 	*p = storedCell{Style: id, Char: char, Width: width, Link: link}
 	g.styles.release(old)
-	row.flags |= RowDirty
+	row.touch(col + 1)
 	if col == len(row.cells)-1 {
 		// Overwriting the last column ends any earlier soft wrap; if this
 		// write itself overflows, the wrap path re-marks the row when the
@@ -370,6 +384,6 @@ func (g *Grid) moveCell(dst, src int) {
 	g.styles.release(d.Style)
 	*d = *s
 	*s = blankStored
-	g.rows[dst/g.Cols].flags |= RowDirty
+	g.rows[dst/g.Cols].touch(dst%g.Cols + 1)
 	g.rows[src/g.Cols].flags |= RowDirty
 }

@@ -48,6 +48,8 @@ const (
 	ActionOpenMenu
 	ActionToggleSearchPanel
 	ActionToggleAIPanel
+	ActionSelectAllInput
+	ActionCutInput
 	ActionCopy
 	ActionPaste
 	ActionToggleResizeMode
@@ -85,12 +87,12 @@ func TranslateKey(key glfw.Key, mods glfw.ModifierKey, appCursorMode bool) KeyRe
 	// compositor's must not do something else the moment the compositor is
 	// not there to take it. Swallowed rather than sent to the shell, since no
 	// control character was meant. See docs/keybindings.md, "Reserved".
-	if !isMacOS && super && ctrl {
+	if ReservedChord(mods) {
 		return KeyResult{Action: ActionNone}
 	}
 
-	// Exit: Ctrl+Q everywhere, plus Super+Q (Cmd+Q-style) on both platforms.
-	if (ctrl && key == glfw.KeyQ) || (super && key == glfw.KeyQ) {
+	// Keep Ctrl+Q (resume output) and Ctrl+R (history search) for the shell.
+	if primary && key == glfw.KeyQ {
 		return KeyResult{Action: ActionExit}
 	}
 
@@ -184,12 +186,11 @@ func TranslateKey(key glfw.Key, mods glfw.ModifierKey, appCursorMode bool) KeyRe
 	if primary && key == glfw.KeyF {
 		return KeyResult{Action: ActionToggleSearchPanel}
 	}
-	if primary && key == glfw.KeyA {
+	if primary && shift && key == glfw.KeyA {
 		return KeyResult{Action: ActionToggleAIPanel}
 	}
 
-	// Resize mode: Ctrl+R everywhere, plus Super+R on both platforms.
-	if (ctrl && !shift && key == glfw.KeyR) || (super && !shift && key == glfw.KeyR) {
+	if (super && !shift || !isMacOS && ctrl && shift) && key == glfw.KeyR {
 		return KeyResult{Action: ActionToggleResizeMode}
 	}
 
@@ -362,4 +363,27 @@ func TranslateChar(char rune, mods glfw.ModifierKey) []byte {
 		return utf8.AppendRune([]byte{0x1b}, char)
 	}
 	return utf8.AppendRune(nil, char)
+}
+
+// ReservedChord also gates context-specific handlers that inspect raw modifiers.
+func ReservedChord(mods glfw.ModifierKey) bool {
+	return !isMacOS && mods&(glfw.ModSuper|glfw.ModControl) == glfw.ModSuper|glfw.ModControl
+}
+
+// InputAction adds text editing shortcuts only inside the focused prompt.
+// Plain Ctrl chords elsewhere still reach the shell or web preview.
+func InputAction(key glfw.Key, mods glfw.ModifierKey) KeyAction {
+	if mods == glfw.ModSuper || (!isMacOS && mods == glfw.ModControl) {
+		switch key {
+		case glfw.KeyA:
+			return ActionSelectAllInput
+		case glfw.KeyX:
+			return ActionCutInput
+		case glfw.KeyC:
+			return ActionCopy
+		case glfw.KeyV:
+			return ActionPaste
+		}
+	}
+	return TranslateKey(key, mods, false).Action
 }

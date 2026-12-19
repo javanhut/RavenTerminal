@@ -71,12 +71,12 @@ func TestTruncateCells(t *testing.T) {
 func TestBulletContinuationIndent(t *testing.T) {
 	msg := []Message{{Role: "assistant", Content: "- " + strings.Repeat("word ", 20)}}
 	lines := BuildWrappedLines(msg, 20)
-	if len(lines) < 2 {
+	if len(lines) < 3 || !lines[0].IsRoleLabel {
 		t.Fatalf("expected wrapped bullet, got %d lines", len(lines))
 	}
-	first := lines[0].Text  // "AI: • word ..."
-	second := lines[1].Text // continuation
-	wantIndent := strings.Repeat(" ", len("AI: ")+grid.StringWidth("• "))
+	first := lines[1].Text  // "• word ..."
+	second := lines[2].Text // continuation
+	wantIndent := strings.Repeat(" ", grid.StringWidth("• "))
 	if !strings.HasPrefix(second, wantIndent) || strings.HasPrefix(second, wantIndent+" ") {
 		t.Errorf("continuation %q should be indented exactly %d cells (first line %q)",
 			second, len(wantIndent), first)
@@ -119,5 +119,77 @@ func TestWrappedForRenderCache(t *testing.T) {
 	p.ThinkingExpanded = true
 	if e := p.WrappedForRender(30); len(e) == 0 {
 		t.Fatal("wrap failed after option toggle")
+	}
+}
+
+func TestConversationBlocks(t *testing.T) {
+	lines := BuildWrappedLines([]Message{{Role: "user", Content: "hello"}, {Role: "assistant", Content: "world"}}, 24)
+	if len(lines) != 5 || lines[0].Text != "You" || !lines[0].IsRoleLabel || lines[1].Text != "hello" || lines[2] != (WrappedLine{}) || lines[3].Text != "Assistant" || !lines[3].IsRoleLabel || lines[4].Text != "world" {
+		t.Fatalf("blocks: %+v", lines)
+	}
+}
+
+// The smallest window used to draw the conversation over the input label.
+func TestShortWindowKeepsConversationVisible(t *testing.T) {
+	p := New()
+	for _, c := range []struct{ h, input, messages int }{{1800, 4, 14}, {1200, 4, 6}, {960, 4, 3}, {800, 2, 3}, {640, 1, 1}, {400, 1, 0}} {
+		l := p.Layout(1400, c.h, 24, 53) // 15pt at 2x, as rendered
+		if l.InputLines != c.input || l.VisibleLines != c.messages {
+			t.Errorf("height %d: input %d messages %d, want %d and %d", c.h, l.InputLines, l.VisibleLines, c.input, c.messages)
+		}
+		if end := l.MessagesStart + (float32(l.VisibleLines)-0.75)*l.LineHeight; l.VisibleLines > 0 && end > l.InputLabelY-l.LineHeight*0.75 {
+			t.Errorf("height %d: conversation overlaps the input label", c.h)
+		}
+	}
+	// Shrinking the box keeps the caret, on the last line, in view.
+	p.Layout(1400, 1800, 24, 53)
+	p.SetInput("a\nb\nc\nd\ne")
+	if p.InputScroll != 1 {
+		t.Fatalf("tall scroll %d", p.InputScroll)
+	}
+	if l := p.Layout(1400, 640, 24, 53); p.InputScroll+l.InputLines != 5 || p.Input != "a\nb\nc\nd\ne" {
+		t.Fatalf("caret hidden: scroll %d of %d", p.InputScroll, l.InputLines)
+	}
+}
+
+func TestChatControlsAndScrolling(t *testing.T) {
+	p := New()
+	for _, cw := range []float32{8, 16, 24} {
+		l := p.Layout(1440, 900, cw, 2*cw)
+		for _, b := range []Button{l.NewChat, l.Send} {
+			if !b.Contains(b.X+b.W/2, b.Y+b.H/2) || b.Contains(b.X+b.W, b.Y) || b.X < l.ContentX || b.X+b.W > l.ContentX+l.ContentWidth {
+				t.Fatalf("button outside layout: %+v", l)
+			}
+		}
+		if l.Send.Y < l.InputBoxY+l.InputBoxH || l.NewChat.Y+l.NewChat.H >= l.MessagesStart {
+			t.Fatalf("overlap: %+v", l)
+		}
+	}
+	p.SetInput("  ")
+	if p.CanSend() {
+		t.Fatal("blank send")
+	}
+	p.SetInput("a\nb\nc\nd\ne")
+	if !p.CanSend() || p.InputScroll != 1 {
+		t.Fatal("expected send and scroll to caret")
+	}
+	p.ScrollInputUp()
+	p.WrapInput(p.InputWrapChars)
+	if p.InputScroll != 0 {
+		t.Fatal("render undid manual scroll")
+	}
+	p.SelectAllInput()
+	p.AppendNewline()
+	if p.Input != "\n" || p.InputSelected {
+		t.Fatal("newline did not replace selection")
+	}
+	p.SetInput("🎨x")
+	p.Backspace()
+	if p.Input != "🎨" {
+		t.Fatal("backspace split unicode")
+	}
+	p.StartLoading()
+	if p.CanSend() {
+		t.Fatal("duplicate submission")
 	}
 }

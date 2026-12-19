@@ -58,37 +58,6 @@ func applyClipboardReadGate(allow bool) {
 	}
 }
 
-// lineBuffer tracks the current line being typed for command interception
-type lineBuffer struct {
-	buffer strings.Builder
-}
-
-func (lb *lineBuffer) addChar(c rune) {
-	lb.buffer.WriteRune(c)
-}
-
-func (lb *lineBuffer) addBytes(data []byte) {
-	lb.buffer.Write(data)
-}
-
-func (lb *lineBuffer) backspace() {
-	s := lb.buffer.String()
-	if len(s) > 0 {
-		// Remove last rune
-		runes := []rune(s)
-		lb.buffer.Reset()
-		lb.buffer.WriteString(string(runes[:len(runes)-1]))
-	}
-}
-
-func (lb *lineBuffer) clear() {
-	lb.buffer.Reset()
-}
-
-func (lb *lineBuffer) getLine() string {
-	return lb.buffer.String()
-}
-
 type searchResponse struct {
 	id      int
 	query   string
@@ -351,6 +320,12 @@ func writePaste(term *parser.Terminal, target interface{ Write([]byte) error }, 
 		clip = "\x1b[200~" + clip + "\x1b[201~"
 	}
 	target.Write([]byte(clip))
+}
+
+// pasteToShell pastes into a pane. The line tracker cannot follow pasted text.
+func pasteToShell(pane *tab.Pane, clip string) {
+	pane.Line.Invalidate()
+	writePaste(pane.Terminal, pane, clip)
 }
 
 func clampInt(value, min, max int) int {

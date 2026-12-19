@@ -40,7 +40,8 @@ func TestSuperLayerEquivalentAcrossPlatforms(t *testing.T) {
 		{"Super+S settings", glfw.KeyS, super, ActionOpenMenu},
 		{"Super+F search panel", glfw.KeyF, super, ActionToggleSearchPanel},
 		{"Super+Shift+F find in scrollback", glfw.KeyF, superShift, ActionFindInScrollback},
-		{"Super+A ai panel", glfw.KeyA, super, ActionToggleAIPanel},
+		{"Super+A reserved for editing", glfw.KeyA, super, ActionNone},
+		{"Super+Shift+A ai panel", glfw.KeyA, superShift, ActionToggleAIPanel},
 		{"Super+R resize mode", glfw.KeyR, super, ActionToggleResizeMode},
 		{"Super+1 select tab", glfw.Key1, super, ActionSelectTab},
 	}
@@ -68,6 +69,9 @@ func TestLinuxCtrlShiftAliases(t *testing.T) {
 		key  glfw.Key
 		want KeyAction
 	}{
+		{"Ctrl+Shift+A ai panel", glfw.KeyA, ActionToggleAIPanel},
+		{"Ctrl+Shift+Q quit", glfw.KeyQ, ActionExit},
+		{"Ctrl+Shift+R resize", glfw.KeyR, ActionToggleResizeMode},
 		{"Ctrl+Shift+C copy", glfw.KeyC, ActionCopy},
 		{"Ctrl+Shift+P paste", glfw.KeyP, ActionPaste},
 		{"Ctrl+Shift+T new tab", glfw.KeyT, ActionNewTab},
@@ -159,5 +163,28 @@ func TestLinuxSuperCtrlIsReservedForTheCompositor(t *testing.T) {
 	isMacOS = true
 	if got := TranslateKey(glfw.KeyT, sc, false).Action; got != ActionNewTab {
 		t.Errorf("mac Cmd+Ctrl+T = %v, want ActionNewTab", got)
+	}
+}
+
+func TestEditingAndShellChords(t *testing.T) {
+	prev := isMacOS
+	defer func() { isMacOS = prev }()
+	for _, mac := range []bool{true, false} {
+		isMacOS = mac
+		for key := glfw.KeyA; key <= glfw.KeyZ; key++ {
+			res := TranslateKey(key, glfw.ModControl, false)
+			if res.Action != ActionInput || string(res.Data) != string(rune(key-glfw.KeyA+1)) {
+				t.Errorf("mac=%v Ctrl+%c intercepted: %+v", mac, key, res)
+			}
+		}
+		if InputAction(glfw.KeyA, glfw.ModSuper) != ActionSelectAllInput || (!mac && InputAction(glfw.KeyA, glfw.ModControl) != ActionSelectAllInput) {
+			t.Fatal("missing input selection")
+		}
+		if InputAction(glfw.KeyA, glfw.ModSuper|glfw.ModShift) != ActionToggleAIPanel {
+			t.Fatal("select all captured toggle")
+		}
+		if ReservedChord(glfw.ModSuper|glfw.ModControl|glfw.ModShift) == mac {
+			t.Fatal("wrong compositor reservation")
+		}
 	}
 }

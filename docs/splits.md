@@ -8,14 +8,18 @@ Each tab can contain up to 16 panes arranged in a tree structure. Panes can be s
 
 ## Keybindings
 
+The Ctrl+Shift shortcuts below are Linux aliases. Cmd on macOS and Super on
+Linux share the same pane shortcuts. Plain Shift+Tab goes to the running
+application.
+
 | Keybinding | Action |
 |------------|--------|
-| Ctrl+Shift+V | Split current pane vertically (side by side) |
-| Ctrl+Shift+H | Split current pane horizontally (stacked) |
-| Ctrl+Shift+W | Close current pane |
-| Shift+Tab | Cycle to next pane |
-| Ctrl+Shift+] | Focus next pane |
-| Ctrl+Shift+[ | Focus previous pane |
+| Cmd/Super+D or Ctrl+Shift+V | Split current pane vertically (side by side) |
+| Cmd/Super+Shift+D or Ctrl+Shift+H | Split current pane horizontally (stacked) |
+| Cmd/Super+W or Ctrl+Shift+W | Close current pane |
+| Cmd/Super+Shift+Tab | Cycle to next pane |
+| Cmd/Super+] or Ctrl+Shift+] | Focus next pane |
+| Cmd/Super+[ or Ctrl+Shift+[ | Focus previous pane |
 
 ## Split Types
 
@@ -100,5 +104,5 @@ When you close a pane with Ctrl+Shift+W:
 - Use vertical splits when comparing files or monitoring multiple processes side by side
 - Use horizontal splits when you need wider terminal output (logs, tables)
 - Combine nested splits for dashboard-style layouts
-- Use Shift+Tab to quickly cycle through panes
+- Use Cmd/Super+] to cycle through panes
 - Combine with tabs to organize different workspaces

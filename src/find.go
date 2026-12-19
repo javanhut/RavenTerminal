@@ -11,11 +11,12 @@ import (
 // duration of a search: matches are absolute buffer rows, which are only
 // meaningful within the grid that produced them.
 type findState struct {
-	open    bool
-	query   string
-	pane    *tab.Pane
-	matches []grid.Match
-	index   int // position within matches; meaningless when matches is empty
+	open     bool
+	query    string
+	selected bool
+	pane     *tab.Pane
+	matches  []grid.Match
+	index    int // position within matches; meaningless when matches is empty
 }
 
 // findGrid returns the grid the current search is bound to, or nil if the find
@@ -112,4 +113,13 @@ func (a *App) findStatus() string {
 	default:
 		return fmt.Sprintf("%d/%d", a.find.index+1, len(a.find.matches))
 	}
+}
+
+func (a *App) insertFind(text string) {
+	if a.find.selected {
+		a.find.query = ""
+		a.find.selected = false
+	}
+	a.find.query += text
+	a.runFind()
 }

@@ -103,10 +103,13 @@ App shortcuts use a leader key — Cmd on macOS, Super or Ctrl+Shift on Linux:
 | Leader+K | Keybindings help panel |
 | Leader+S | Settings menu |
 | Leader+T / Leader+X | New / close tab |
-| Leader+D / Leader+Shift+D | Split pane vertically / horizontally |
+| Cmd/Super+D / Cmd/Super+Shift+D | Split pane vertically / horizontally |
 | Leader+W | Close pane |
 | Leader+F | Toggle web search panel (when enabled) |
-| Leader+A | Toggle AI chat panel (when enabled) |
+| Cmd/Super+Shift+A (also Ctrl+Shift+A on Linux) | Toggle AI chat panel (when enabled) |
+| Cmd/Super+A (also Ctrl+A on Linux) | Select all text in the focused input |
+| Cmd/Super+Shift+F | Find in scrollback |
+| Leader+R / Leader+Q | Toggle pane resize mode / quit Raven |
 | Shift+Enter | Toggle fullscreen |
 | Leader+= / Leader+- / Leader+0 | Zoom in / out / reset |
 

@@ -442,56 +442,66 @@ func (g *Grid) writeCharLocked(c rune, sr *styleRef, link uint16) {
 // ASCII (width is then always 1); the parser's fast path does. The caller must
 // hold g.mu (see LockBatch).
 func (g *Grid) WriteBytesLocked(bs []byte, fg, bg Color, flags CellFlags, link uint16, ulStyle uint8, ulColor Color) {
-	// Intern the shared style ONCE for the whole run, as in WriteRunesLocked.
-	sr := g.styles.ref(Style{Fg: fg, Bg: bg, UnderlineColor: ulColor, Flags: flags, UnderlineStyle: ulStyle})
-	for _, b := range bs {
-		g.writeByteLocked(b, &sr, link)
+	if len(bs) == 0 {
+		return
 	}
-	g.styles.done(sr)
-}
-
-// writeByteLocked is writeCharLocked specialized for a printable ASCII byte
-// (0x20-0x7e): width is always 1, so the width lookup, combining-mark, and
-// wide-char branches are provably unreachable and dropped. The wrap,
-// wrap-pending, dirty, and REP bookkeeping match writeCharLocked exactly.
-// The caller must hold g.mu and pass a style handle it owns (see styleSet.ref).
-func (g *Grid) writeByteLocked(b byte, sr *styleRef, link uint16) {
-	if g.wrapPending {
-		if g.autoWrap {
-			// The line we're leaving continued because it filled the last
-			// column: mark it soft-wrapped so reflow can rejoin it.
-			g.rows[g.CursorRow].flags |= RowSoftWrapped
-			g.cursorNewline()
-		}
-		g.wrapPending = false
+	// With wrapping disabled only the final byte written to the last
+	// column survives. Count that cell once when reserving style refs.
+	count := len(bs)
+	if !g.autoWrap {
+		count = min(count, max(1, g.Cols-g.CursorCol))
 	}
-
-	// Handle auto-wrap if at end of line
-	if g.CursorCol >= g.Cols {
-		if g.autoWrap {
-			g.cursorNewline()
-		} else {
-			// No auto-wrap: stay at last column, overwrite
-			g.CursorCol = g.Cols - 1
-		}
+	st := Style{Fg: fg, Bg: bg, UnderlineColor: ulColor, Flags: flags, UnderlineStyle: ulStyle}
+	id := g.styles.intern(st)
+	// intern supplies the first reference. Reserve all remaining cells now
+	// so a scroll or an overwrite cannot free this style mid-run.
+	if id != 0 {
+		g.styles.entries[id].refs += uint32(count - 1)
 	}
-
-	row := g.rows[g.CursorRow]
-	g.putCellStyledRow(row, g.CursorCol, rune(b), sr.take(), CellWidthNormal, link)
-	g.CursorCol++
-
-	// If we advanced past the last column, set wrap pending (DECAWM behavior)
-	if g.CursorCol >= g.Cols {
-		if g.autoWrap {
-			g.wrapPending = true
-		}
-		g.CursorCol = g.Cols - 1
-	}
-
-	// Save for REP sequence
-	g.lastChar = rune(b)
-	g.lastStyle = sr.style
+	g.lastChar = rune(bs[len(bs)-1])
+	g.lastStyle = st
 	g.lastLink = link
+	// Printable ASCII is one cell per byte. Do wrap and dirty bookkeeping
+	// once per row span, retaining the run's style across any intervening scroll.
+	for len(bs) > 0 {
+		if g.wrapPending || g.CursorCol >= g.Cols {
+			if g.autoWrap {
+				if g.wrapPending {
+					g.rows[g.CursorRow].flags |= RowSoftWrapped
+				}
+				g.cursorNewline()
+			} else {
+				g.CursorCol = g.Cols - 1
+			}
+			g.wrapPending = false
+		}
+		row := g.rows[g.CursorRow]
+		n := min(len(bs), g.Cols-g.CursorCol)
+		cells := row.cells[g.CursorCol : g.CursorCol+n]
+		if g.CursorCol < row.used {
+			for _, old := range cells[:min(n, row.used-g.CursorCol)] {
+				if old.Style != 0 {
+					g.styles.release(old.Style)
+				}
+			}
+		}
+		for i, b := range bs[:n] {
+			cells[i] = storedCell{Char: rune(b), Width: CellWidthNormal, Style: id, Link: link}
+		}
+		g.CursorCol += n
+		row.touch(g.CursorCol)
+		bs = bs[n:]
+		if g.CursorCol == g.Cols {
+			row.flags &^= RowSoftWrapped
+			g.CursorCol--
+			g.wrapPending = g.autoWrap
+			// With DECAWM off all remaining bytes overwrite the last cell.
+			if !g.autoWrap && len(bs) > 0 {
+				cells[n-1].Char = g.lastChar
+				break
+			}
+		}
+	}
 }
 
 // appendCombining attaches a zero-width codepoint to the most recently written
@@ -519,7 +529,7 @@ func (g *Grid) appendCombining(r rune) {
 	}
 	cluster = append(cluster, r)
 	p.Grapheme = g.internGrapheme(cluster)
-	g.rows[row].flags |= RowDirty
+	g.rows[row].touch(col + 1)
 }
 
 // cursorNewline moves cursor to next line (internal, no lock)
@@ -774,11 +784,10 @@ func (g *Grid) scrollUpInternalWithBg(bg Color) {
 	// The top row enters scrollback (pointer move; its style refs travel with
 	// it). Rows shift up by pointer rotation; a fresh blank row fills the bottom.
 	g.pushHistory(g.rows[0])
-	for row := 0; row < g.Rows-1; row++ {
-		g.rows[row] = g.rows[row+1]
-		// Moved to a new display row: force re-copy at the next snapshot.
-		g.rows[row].flags |= RowDirty
-	}
+	// Every row moved. Invalidate the mapping once instead of setting a
+	// flag on each row. The new bottom row is dirty for RedrawNeeded.
+	copy(g.rows, g.rows[1:])
+	g.snapInvalid = true
 	g.rows[g.Rows-1] = g.blankRow(bg)
 }
 
@@ -1685,6 +1694,7 @@ func (g *Grid) Resize(cols, rows int) {
 		nr := g.blankRowN(cols, g.eraseBg)
 		if row < keepRows && keepCols > 0 {
 			src := g.rows[row]
+			nr.touch(keepCols)
 			// nr is uniformly filled by blankRowN, so the refs on the
 			// overwritten prefix drop in one call; the copied-in source
 			// styles are retained per run of equal ids.

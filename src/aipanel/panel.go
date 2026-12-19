@@ -1,6 +1,7 @@
 package aipanel
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -42,6 +43,13 @@ func truncateCells(s string, max int) string {
 // Spinner frames for loading animation
 var spinnerFrames = []string{"|", "/", "-", "\\"}
 
+// The input box shows up to inputVisibleLines. A short window shrinks it so the
+// conversation keeps minMessageLines.
+const (
+	inputVisibleLines = 4
+	minMessageLines   = 3
+)
+
 const spinnerFrameRate = 100 * time.Millisecond
 
 type Message struct {
@@ -51,12 +59,13 @@ type Message struct {
 }
 
 type WrappedLine struct {
-	Role       string
-	Text       string
-	InCode     bool // Whether this line is inside a code block
-	IsHeader   bool // Whether this is a header line
-	IsBullet   bool // Whether this is a bullet point
-	IsThinking bool // Whether this line is thinking content
+	Role        string
+	Text        string
+	InCode      bool // Whether this line is inside a code block
+	IsRoleLabel bool
+	IsHeader    bool // Whether this is a header line
+	IsBullet    bool // Whether this is a bullet point
+	IsThinking  bool // Whether this line is thinking content
 }
 
 type Panel struct {
@@ -65,22 +74,23 @@ type Panel struct {
 	Focused bool
 	// WidthPercent is the panel width as a percent of the window (25-50,
 	// from config panel_width_percent). Zero/out-of-range means default.
-	WidthPercent float32
-	Input        string
-	Status       string
-	Loading      bool
-	Messages     []Message
-	Scroll       int
-	AutoScroll   bool
-	WasAtBottom  bool // Track if user was at bottom before new content
-	WrapChars    int
-	WrappedLines []WrappedLine
-	wrapCache    wrapCacheKey
-	RequestID    int
-	ModelLoaded  bool
-	LoadedURL    string
-	LoadedModel  string
-	LoadingStart time.Time
+	WidthPercent  float32
+	Input         string
+	Status        string
+	Loading       bool
+	Messages      []Message
+	Scroll        int
+	AutoScroll    bool
+	WasAtBottom   bool // Track if user was at bottom before new content
+	WrapChars     int
+	WrappedLines  []WrappedLine
+	wrapCache     wrapCacheKey
+	RequestID     int
+	cancelRequest context.CancelFunc
+	ModelLoaded   bool
+	LoadedURL     string
+	LoadedModel   string
+	LoadingStart  time.Time
 
 	// Thinking model support
 	ShowThinking     bool // Whether to show thinking content
@@ -88,8 +98,10 @@ type Panel struct {
 	ThinkingMode     bool // Whether thinking mode is enabled for requests
 
 	// Multiline input support
+	InputSelected  bool     // Entire draft selected, independent of transcript selection
 	InputCursorPos int      // Cursor position in input string
 	InputScroll    int      // Scroll offset for input area (in lines)
+	inputRows      int      // Input lines the last Layout had room for (0: not laid out)
 	InputLines     []string // Wrapped input lines for display
 	InputWrapChars int      // Characters per line for wrapping
 
@@ -113,6 +125,7 @@ type Layout struct {
 	ContentWidth  float32
 	LineHeight    float32
 	HeaderY       float32
+	NewChat, Send Button
 	StatusY       float32
 	MessagesStart float32
 	MessagesEnd   float32
@@ -148,20 +161,34 @@ func (p *Panel) SetEnabled(enabled bool) {
 	}
 }
 
+// NewChat discards conversation state while retaining configuration and the warm model.
+func (p *Panel) NewChat() {
+	if p.cancelRequest != nil {
+		p.cancelRequest()
+	}
+	// Never reuse an ID. Responses may already be queued when cancellation runs.
+	*p = Panel{
+		Open: p.Open, Enabled: p.Enabled, Focused: p.Focused, WidthPercent: p.WidthPercent,
+		RequestID: p.RequestID + 1, ModelLoaded: p.ModelLoaded, LoadedURL: p.LoadedURL, LoadedModel: p.LoadedModel,
+		ShowThinking: p.ShowThinking, ThinkingMode: p.ThinkingMode,
+	}
+}
+
 func (p *Panel) Reset() {
-	p.Input = ""
-	p.Status = ""
-	p.Loading = false
-	p.Messages = nil
-	p.Scroll = 0
-	p.AutoScroll = false
-	p.WrapChars = 0
-	p.WrappedLines = nil
-	p.RequestID = 0
+	p.NewChat()
 	p.ModelLoaded = false
 	p.LoadedURL = ""
 	p.LoadedModel = ""
-	p.ThinkingExpanded = false
+}
+
+func (p *Panel) BeginRequest(cancel context.CancelFunc) int {
+	if p.cancelRequest != nil {
+		p.cancelRequest()
+	}
+	p.cancelRequest = cancel
+	p.RequestID++
+	p.StartLoading()
+	return p.RequestID
 }
 
 // ToggleThinkingExpanded toggles the expanded state of thinking content
@@ -170,24 +197,42 @@ func (p *Panel) ToggleThinkingExpanded() {
 }
 
 func (p *Panel) SetInput(text string) {
+	p.InputSelected = false
 	p.Input = text
 	p.InputCursorPos = len(text)
 	p.updateInputLines()
 }
 
-func (p *Panel) AppendInput(char rune) {
-	p.Input += string(char)
-	p.InputCursorPos = len(p.Input)
-	p.updateInputLines()
+func (p *Panel) SelectAllInput() {
+	p.InputSelected = p.Input != ""
 }
 
-func (p *Panel) AppendNewline() {
-	p.Input += "\n"
-	p.InputCursorPos = len(p.Input)
-	p.updateInputLines()
+func (p *Panel) InsertInput(text string) {
+	if text == "" {
+		return
+	}
+	if p.InputSelected {
+		p.ClearInput()
+	}
+	p.SetInput(p.Input + text)
+}
+
+func (p *Panel) AppendInput(char rune) { p.InsertInput(string(char)) }
+
+func (p *Panel) AppendNewline() { p.InsertInput("\n") }
+
+func (p *Panel) DeleteSelection() bool {
+	if !p.InputSelected {
+		return false
+	}
+	p.ClearInput()
+	return true
 }
 
 func (p *Panel) Backspace() {
+	if p.DeleteSelection() {
+		return
+	}
 	if p.Input == "" {
 		return
 	}
@@ -198,6 +243,7 @@ func (p *Panel) Backspace() {
 }
 
 func (p *Panel) ClearInput() {
+	p.InputSelected = false
 	p.Input = ""
 	p.InputCursorPos = 0
 	p.InputScroll = 0
@@ -210,12 +256,19 @@ func (p *Panel) updateInputLines() {
 		p.InputWrapChars = 40 // Default
 	}
 	p.InputLines = wrapInputText(p.Input, p.InputWrapChars)
+	rows := p.inputRows
+	if rows == 0 {
+		rows = inputVisibleLines
+	}
+	p.EnsureInputCursorVisible(rows)
 }
 
 // WrapInput wraps input text and updates scroll position
 func (p *Panel) WrapInput(maxChars int) []string {
-	p.InputWrapChars = maxChars
-	p.InputLines = wrapInputText(p.Input, maxChars)
+	if p.InputWrapChars != maxChars || p.InputLines == nil {
+		p.InputWrapChars = maxChars
+		p.updateInputLines()
+	}
 	return p.InputLines
 }
 
@@ -399,6 +452,16 @@ func (p *Panel) RestoreScrollPosition(visibleLines int) {
 	}
 }
 
+type Button struct{ X, Y, W, H float32 }
+
+func (b Button) Contains(x, y float32) bool {
+	return x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H
+}
+
+func (p *Panel) CanSend() bool {
+	return !p.Loading && strings.TrimSpace(p.Input) != ""
+}
+
 func (p *Panel) Layout(width, height int, cellWidth, cellHeight float32) Layout {
 	pct := p.WidthPercent
 	if pct < 25 || pct > 50 {
@@ -457,18 +520,33 @@ func (p *Panel) Layout(width, height int, cellWidth, cellHeight float32) Layout 
 	statusY := headerY + lineHeight*1.1
 	footerY := panelY + panelHeight - lineHeight*0.6
 
-	// Multiline input box - 4 lines tall
-	inputVisibleLines := 4
-	inputBoxH := lineHeight * float32(inputVisibleLines)
-	inputLabelY := footerY - inputBoxH - lineHeight*1.0
+	// The header, status, labels and footer take 5.75 lines.
+	inputRows := min(max(int(panelHeight/lineHeight-5.75)-minMessageLines, 1), inputVisibleLines)
+	if inputRows != p.inputRows {
+		p.inputRows = inputRows
+		p.EnsureInputCursorVisible(inputRows) // keep the caret in the resized box
+	}
+	inputBoxH := lineHeight * float32(inputRows)
+	inputLabelY := footerY - inputBoxH - lineHeight*1.25
 	inputBoxY := inputLabelY + lineHeight*0.35
 
 	messagesStart := statusY + lineHeight*1.0
 	messagesEnd := inputLabelY - lineHeight*0.6
 
-	visibleLines := max(int((messagesEnd-messagesStart)/lineHeight), 1)
+	// One line of text still clears the input label with 0.4 lines of room.
+	// With less, show none rather than draw over it.
+	visibleLines := int((messagesEnd - messagesStart) / lineHeight)
+	if visibleLines < 1 && messagesEnd-messagesStart >= lineHeight*0.4 {
+		visibleLines = 1
+	}
+	visibleLines = max(visibleLines, 0)
 
+	button := func(n, baseline float32) Button {
+		w := min(n*cellWidth, max(contentWidth, 0))
+		return Button{contentX + contentWidth - w, baseline - lineHeight*0.75, w, lineHeight}
+	}
 	return Layout{
+		NewChat: button(10, headerY), Send: button(6, footerY),
 		PanelX:        panelX,
 		PanelY:        panelY,
 		PanelWidth:    panelWidth,
@@ -483,7 +561,7 @@ func (p *Panel) Layout(width, height int, cellWidth, cellHeight float32) Layout 
 		InputLabelY:   inputLabelY,
 		InputBoxY:     inputBoxY,
 		InputBoxH:     inputBoxH,
-		InputLines:    inputVisibleLines,
+		InputLines:    inputRows,
 		FooterY:       footerY,
 		VisibleLines:  visibleLines,
 	}
@@ -538,14 +616,21 @@ func BuildWrappedLinesWithThinking(messages []Message, maxChars int, showThinkin
 	lines := []WrappedLine{}
 	for i, message := range messages {
 		role := strings.TrimSpace(message.Role)
-		prefix := "AI: "
-		if role == "user" {
-			prefix = "You: "
-		} else if role == "error" {
+		prefix := ""
+		switch role {
+		case "user", "assistant":
+			label := "Assistant"
+			if role == "user" {
+				label = "You"
+			}
+			lines = append(lines, WrappedLine{Role: role, Text: label, IsRoleLabel: true})
+		case "tool":
+			prefix = "⚙ "
+		case "error":
 			prefix = "Error: "
-		} else if role == "tool" {
-			prefix = "⚙ " // tool activity note, rendered dim
-		} else if role != "" && role != "assistant" {
+		case "":
+			prefix = "AI: "
+		default:
 			prefix = role + ": "
 		}
 		indent := strings.Repeat(" ", cells(prefix))

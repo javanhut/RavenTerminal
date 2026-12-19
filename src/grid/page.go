@@ -24,6 +24,14 @@ const rowPoolMax = 64
 type Row struct {
 	cells []storedCell
 	flags RowFlags
+	// Cells at and beyond used are guaranteed to be default blanks. This
+	// conservative bound lets erases and row recycling skip untouched tails.
+	used int
+}
+
+func (r *Row) touch(end int) {
+	r.used = max(r.used, end)
+	r.flags |= RowDirty
 }
 
 // newRow allocates a blank row of the given width (default style).
@@ -53,15 +61,34 @@ func (g *Grid) blankRowN(cols int, bg Color) *Row {
 		// A resize changed the width, so every pooled row is the wrong size.
 		g.freeRows = g.freeRows[:0]
 	}
-	r := &Row{cells: make([]storedCell, cols)}
+	r := &Row{cells: make([]storedCell, cols), used: cols}
 	g.fillRow(r, bg)
 	return r
 }
+
+// A default blank owns no style references, so blanking a row can use a
+// single bulk copy for common widths. Wider grids use the same block in chunks.
+var blankCells = func() [256]storedCell {
+	var cells [256]storedCell
+	for i := range cells {
+		cells[i] = blankStored
+	}
+	return cells
+}()
 
 // fillRow paints a row blank at the given background (BCE), taking one style
 // reference per cell. It does NOT release what the row previously held, so the
 // caller must own a row that is fresh or already released.
 func (g *Grid) fillRow(r *Row, bg Color) {
+	if bg == DefaultBg() {
+		for cells := r.cells[:r.used]; len(cells) > 0; {
+			cells = cells[copy(cells, blankCells[:]):]
+		}
+		r.used = 0
+		r.flags = RowDirty
+		return
+	}
+	r.used = len(r.cells)
 	id := g.styles.intern(styleOf(NewCellWithBg(bg))) // ref=1 owner
 	g.styles.retainN(id, len(r.cells))                // one ref per cell, in bulk
 	for i := range r.cells {
@@ -97,7 +124,14 @@ func (g *Grid) fillSpan(row, col0, col1 int, bg Color) {
 	if col1 == g.Cols {
 		g.rows[row].flags &^= RowSoftWrapped
 	}
-	cells := g.rows[row].cells
+	r := g.rows[row]
+	if bg == DefaultBg() {
+		col1 = min(col1, r.used)
+		if col0 >= col1 {
+			return
+		}
+	}
+	cells := r.cells
 	st := styleOf(NewCellWithBg(bg))
 	// Compare against the target blank WITHOUT touching refcounts first:
 	// lookup takes no reference, so an all-match span costs only comparisons.
@@ -132,7 +166,10 @@ func (g *Grid) fillSpan(row, col0, col1 int, bg Color) {
 		copy(cells[col0+n:col1], cells[col0:col0+n])
 	}
 	g.styles.release(id) // drop owner ref; cells hold (col1-col0) refs
-	g.rows[row].flags |= RowDirty
+	r.touch(col1)
+	if id == 0 && col1 == r.used {
+		r.used = col0
+	}
 }
 
 // clearRow releases a row's existing style references and refills it with the
@@ -158,7 +195,10 @@ func (g *Grid) recycleRow(r *Row) {
 // one style id are released as a single run — a uniformly-styled row (the
 // common case) is one releaseN instead of one release per cell.
 func (g *Grid) releaseRow(r *Row) {
-	cells := r.cells
+	if len(g.styles.byStyle) == 0 {
+		return
+	}
+	cells := r.cells[:r.used]
 	i := 0
 	for i < len(cells) {
 		id := cells[i].Style

@@ -36,6 +36,7 @@ type Panel struct {
 	// WidthPercent is the panel width as a percent of the window (25-50,
 	// from config panel_width_percent). Zero/out-of-range means default.
 	WidthPercent     float32
+	QuerySelected    bool
 	Query            string
 	LastQuery        string
 	QueryDirty       bool
@@ -82,10 +83,11 @@ type Panel struct {
 	savedStatus      string
 
 	// In-page find (preview mode)
-	FindActive  bool // find UI on: matches highlighted, status shows the query
-	FindEditing bool // typed runes edit FindQuery instead of the search query
-	FindQuery   string
-	FindMatch   int // index into FindMatchLines (-1 = none)
+	FindActive   bool // find UI on: matches highlighted, status shows the query
+	FindSelected bool
+	FindEditing  bool // typed runes edit FindQuery instead of the search query
+	FindQuery    string
+	FindMatch    int // index into FindMatchLines (-1 = none)
 
 	// Links extracted from the previewed page ("[n]" markers in the text)
 	Links        []websearch.Link
@@ -151,6 +153,7 @@ func (p *Panel) SetEnabled(enabled bool) {
 func (p *Panel) SetQuery(text string) {
 	// Editing the query leaves the bookmark view.
 	p.HideBookmarks()
+	p.QuerySelected = false
 	p.Query = text
 	p.QueryDirty = p.Query != p.LastQuery
 	if p.Mode == ModePreview {
@@ -162,7 +165,14 @@ func (p *Panel) SetQuery(text string) {
 }
 
 func (p *Panel) AppendQuery(char rune) {
-	p.SetQuery(p.Query + string(char))
+	p.InsertQuery(string(char))
+}
+
+func (p *Panel) InsertQuery(text string) {
+	if p.QuerySelected {
+		p.Query = ""
+	}
+	p.SetQuery(p.Query + text)
 }
 
 func (p *Panel) Backspace() {
@@ -441,6 +451,7 @@ func (p *Panel) HistoryUp() bool {
 	}
 
 	p.HistoryIndex = nextIdx
+	p.QuerySelected = false
 	p.Query = p.History[p.HistoryIndex]
 	p.QueryDirty = p.Query != p.LastQuery
 	return true
@@ -455,9 +466,11 @@ func (p *Panel) HistoryDown() bool {
 	p.HistoryIndex--
 	if p.HistoryIndex < 0 {
 		// Restore original query
+		p.QuerySelected = false
 		p.Query = p.TempQuery
 		p.TempQuery = ""
 	} else {
+		p.QuerySelected = false
 		p.Query = p.History[p.HistoryIndex]
 	}
 	p.QueryDirty = p.Query != p.LastQuery
@@ -525,6 +538,7 @@ func (p *Panel) FindMatchLines() []int {
 // StartFind enters in-page find mode with an empty query.
 func (p *Panel) StartFind() {
 	p.FindActive = true
+	p.FindSelected = false
 	p.FindEditing = true
 	p.FindQuery = ""
 	p.FindMatch = -1
@@ -533,6 +547,7 @@ func (p *Panel) StartFind() {
 // ExitFind leaves in-page find mode and clears its state.
 func (p *Panel) ExitFind() {
 	p.FindActive = false
+	p.FindSelected = false
 	p.FindEditing = false
 	p.FindQuery = ""
 	p.FindMatch = -1
@@ -540,12 +555,20 @@ func (p *Panel) ExitFind() {
 
 // AppendFind appends a rune to the find query.
 func (p *Panel) AppendFind(char rune) {
-	p.FindQuery += string(char)
+	p.InsertFind(string(char))
+}
+
+func (p *Panel) InsertFind(text string) {
+	if p.FindSelected {
+		p.FindClear()
+	}
+	p.FindQuery += text
 	p.FindMatch = -1
 }
 
 // FindClear empties the find query (Ctrl+U while editing it).
 func (p *Panel) FindClear() {
+	p.FindSelected = false
 	p.FindQuery = ""
 	p.FindMatch = -1
 }
@@ -563,6 +586,7 @@ func (p *Panel) FindBackspace() {
 // ConfirmFind leaves edit mode and jumps to the first match at or after the
 // current scroll position, wrapping to the top match when there is none.
 func (p *Panel) ConfirmFind(visibleLines int) {
+	p.FindSelected = false
 	p.FindEditing = false
 	matches := p.FindMatchLines()
 	if len(matches) == 0 {

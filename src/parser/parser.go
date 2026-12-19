@@ -242,6 +242,31 @@ func (t *Terminal) Process(data []byte) {
 
 	for i := 0; i < len(data); {
 		b := data[i]
+		// PTYs commonly emit CRLF together. LNM's extra CR is redundant.
+		if b == '\r' && i+1 < len(data) && data[i+1] == '\n' && t.state == StateGround && t.utf8Remaining == 0 {
+			t.Grid.CarriageReturnLocked()
+			t.Grid.NewlineLocked()
+			i += 2
+			continue
+		}
+		// A complete CSI in this chunk needs no byte-at-a-time state changes.
+		// Leave split, aborted, oversized or control-bearing sequences to the
+		// streaming parser. executeCSI only reads the parameter bytes.
+		if b == 0x1b && t.state == StateGround && t.utf8Remaining == 0 && i+2 < len(data) && data[i+1] == '[' {
+			start := i + 2
+			j := start
+			for j < len(data) && j-start < maxCSILen && data[j] >= 0x20 && data[j] <= 0x3f {
+				j++
+			}
+			if j < len(data) && j-start < maxCSILen && data[j] >= 0x40 && data[j] <= 0x7e {
+				scratch := t.csiBuf
+				t.csiBuf = data[start:j:j]
+				t.executeCSI(data[j])
+				t.csiBuf = scratch
+				i = j + 1
+				continue
+			}
+		}
 		// Fast path: a run of printable ASCII in ground state with plain
 		// charset and no insert mode is written through the grid's batch path,
 		// byte-direct (no []rune conversion). Everything else falls back to
@@ -655,7 +680,16 @@ func (t *Terminal) executeCSI(final byte) {
 		}
 		// Parsed in a single pass here; the generic parseParams is skipped so
 		// SGR sequences are not parsed twice.
-		t.executeSGR(t.parseSGRParams())
+		// Common single-attribute sequences do not need the extended
+		// color/sub-parameter parser.
+		s := t.csiBuf
+		if len(s) == 1 && s[0] >= '0' && s[0] <= '9' {
+			t.executeSGR([]int{int(s[0] - '0')})
+		} else if len(s) == 2 && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' {
+			t.executeSGR([]int{int(s[0]-'0')*10 + int(s[1]-'0')})
+		} else {
+			t.executeSGR(t.parseSGRParams())
+		}
 		return
 	}
 
@@ -1603,6 +1637,9 @@ func (t *Terminal) appendSGRPart(params []int, part []byte) []int {
 // be consumed before the next parse.
 func (t *Terminal) parseParams() []int {
 	s := t.csiBuf
+	if len(s) == 0 {
+		return nil
+	}
 	// Remove private/prefix indicators (?, >, <, =, !), one byte each in this
 	// order (chained, matching the old strings.TrimPrefix sequence).
 	for _, p := range [...]byte{'?', '>', '<', '=', '!'} {

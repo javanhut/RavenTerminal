@@ -3,7 +3,6 @@ package commands
 import (
 	"fmt"
 	"github.com/javanhut/RavenTerminal/src/assets/fonts"
-	"runtime"
 	"strings"
 )
 
@@ -54,50 +53,27 @@ func HandleCommand(input string, fontChanger FontChanger) CommandResult {
 }
 
 func getKeybindingsHelp() string {
-	// Platform-aware modifier: macOS uses Cmd for app shortcuts, others Ctrl+Shift.
-	mod := "Ctrl+Shift"
-	exitKey := "Ctrl+Q"
-	nextTab := "Ctrl+Tab"
-	prevTab := "Ctrl+Shift+Tab"
-	if runtime.GOOS == "darwin" {
-		mod = "Cmd"
-		exitKey = "Cmd+Q"
-		nextTab = "Cmd+Shift+]"
-		prevTab = "Cmd+Shift+["
+	var out strings.Builder
+	out.WriteString("Raven Terminal - Keybindings\n")
+	for _, section := range HelpSections() {
+		fmt.Fprintf(&out, "\n%s\n", section.Title)
+		for _, row := range section.Bindings {
+			fmt.Fprintf(&out, "  %-25s  %s\n", row[0], row[1])
+		}
 	}
-	return fmt.Sprintf(`
-Raven Terminal - Keybindings
-============================
-
-General:
-  %-15s Exit terminal
-  Shift+Enter     Toggle fullscreen mode
-
-Tabs:
-  %-15s New tab
-  %-15s Close current tab
-  %-15s Jump to tab N
-  %-15s Next tab
-  %-15s Previous tab
-
-Scrolling:`+`
-  Mouse wheel     Scroll up/down (3 lines)
-  Shift+Up        Scroll up 1 line
-  Shift+Down      Scroll down 1 line
-  Shift+PageUp    Scroll up 5 lines
-  Shift+PageDown  Scroll down 5 lines
-
-Mouse:
+	out.WriteString(`
+Mouse
   Drag            Select text and copy to clipboard
   Right-click     Copy selection or paste clipboard
 
-Terminal Commands:
+Terminal Commands
   keybindings     Show this help
   change-font     List available fonts
   change-font <name>  Change font (e.g., change-font firacode)
   list-fonts      List available fonts
 
-`, exitKey, mod+"+T", mod+"+X", mod+"+1..9", nextTab, prevTab)
+`)
+	return out.String()
 }
 
 func handleChangeFont(fontName string, fontChanger FontChanger) CommandResult {

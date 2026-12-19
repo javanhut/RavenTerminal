@@ -84,6 +84,27 @@ func (a *App) showToast(message string) {
 	a.toast.expiresAt = time.Now().Add(900 * time.Millisecond)
 }
 
+// The shell has already received the typed characters. Clear its pending
+// edit with Ctrl+U, never a newline that would execute the command a second time.
+func (a *App) handleLocalCommand(typed *tab.LineTracker, term *parser.Terminal, write func([]byte) error) bool {
+	line := typed.Text()
+	typed.Clear()
+	if _, _, alt, _ := term.MouseState(); alt {
+		return false
+	}
+	result := commands.HandleCommand(line, a.renderer)
+	if !result.Handled {
+		return false
+	}
+	// Move the prompt below the output first: the shell's reply to Ctrl+U
+	// then redraws it there.
+	term.GetGrid().PrintAboveInput(result.Output)
+	if err := write([]byte{0x15}); err != nil {
+		a.showToast("Could not clear shell input")
+	}
+	return true
+}
+
 func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Action, mods glfw.ModifierKey) {
 	// Ctrl gates the link underline inside mouse-reporting apps, so toggling
 	// it re-evaluates the hover without waiting for the mouse to move.
@@ -98,6 +119,9 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 	}
 
 	a.currentMods = mods
+	if keybindings.ReservedChord(mods) {
+		return
+	}
 	activeTab := a.tabManager.ActiveTab()
 	if activeTab == nil {
 		return
@@ -105,6 +129,10 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 
 	// The sudo fingerprint modal sits above everything, so it sees keys first.
 	if a.fingerprintKey(key, mods) {
+		return
+	}
+
+	if a.handleInputShortcut(key, mods, glfw.GetClipboardString, glfw.SetClipboardString) {
 		return
 	}
 
@@ -138,7 +166,10 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 			return
 		}
 		// Super+Shift+F again closes the bar, matching the toggle it opened with.
-		if keybindings.TranslateKey(key, mods, false).Action == keybindings.ActionFindInScrollback {
+		switch keybindings.TranslateKey(key, mods, false).Action {
+		case keybindings.ActionInput:
+			return // Editing keys must never reach the PTY.
+		case keybindings.ActionFindInScrollback:
 			a.closeFind()
 			return
 		}
@@ -148,16 +179,6 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 
 	// Handle settings menu input when open
 	if a.settingsMenu.IsOpen() {
-		appCursor := activeTab.Terminal.AppCursorKeys()
-		result := keybindings.TranslateKey(key, mods, appCursor)
-		if result.Action == keybindings.ActionPaste && a.settingsMenu.InputMode() {
-			clip := glfw.GetClipboardString()
-			if clip != "" {
-				a.settingsMenu.HandlePaste(clip)
-				a.showToast("Pasted from clipboard")
-			}
-			return
-		}
 		switch key {
 		case glfw.KeyUp:
 			// While editing, Up/Down walk the text: line-wise in a multi-line
@@ -285,25 +306,13 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 			goto handleTerminalInput
 		}
 
-		switch result.Action {
-		case keybindings.ActionCopy:
-			// In AI panel, copy the last assistant response
+		if result.Action == keybindings.ActionCopy {
 			lastResponse := a.aiPanel.GetLastAssistantMessage()
 			if lastResponse != "" {
 				glfw.SetClipboardString(lastResponse)
 				a.showToast("Copied AI response")
 			} else {
 				a.showToast("No AI response to copy")
-			}
-			return
-		case keybindings.ActionPaste:
-			clip := glfw.GetClipboardString()
-			if clip != "" {
-				clip = strings.ReplaceAll(clip, "\r\n", "\n")
-				clip = strings.ReplaceAll(clip, "\r", "\n")
-				clip = strings.ReplaceAll(clip, "\n", " ")
-				a.aiPanel.SetInput(a.aiPanel.Input + clip)
-				a.showToast("Pasted into AI prompt")
 			}
 			return
 		}
@@ -330,19 +339,10 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 		}
 
 		// Ctrl+T: toggle thinking expansion
-		if mods&glfw.ModControl != 0 && key == glfw.KeyT {
+		if mods == glfw.ModControl && key == glfw.KeyT {
 			if aipanel.HasThinkingContent(a.aiPanel.Messages) {
 				a.aiPanel.ToggleThinkingExpanded()
 			}
-			return
-		}
-
-		// Ctrl+Enter: send message (legacy chord, same as plain Enter)
-		if mods&glfw.ModControl != 0 && (key == glfw.KeyEnter || key == glfw.KeyKPEnter) {
-			if a.aiPanel.Loading {
-				return
-			}
-			a.startAIChat(a.aiPanel.Input)
 			return
 		}
 
@@ -352,18 +352,12 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 			a.aiPanel.Open = false
 			return
 		case glfw.KeyEnter, glfw.KeyKPEnter:
-			if action == glfw.Repeat {
-				return
-			}
-			// Shift+Enter inserts a newline; plain Enter sends.
-			if mods&glfw.ModShift != 0 {
+			// Ctrl+Enter also sends, including the legacy Ctrl+Shift+Enter chord.
+			if mods&glfw.ModShift != 0 && mods&glfw.ModControl == 0 {
 				a.aiPanel.AppendNewline()
 				return
 			}
-			if a.aiPanel.Loading {
-				return
-			}
-			a.startAIChat(a.aiPanel.Input)
+			a.submitAIInput()
 			return
 		case glfw.KeyUp:
 			// Scroll input if multiline, otherwise scroll messages
@@ -452,22 +446,13 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 			goto handleTerminalInput
 		}
 
-		switch result.Action {
-		case keybindings.ActionCopy:
+		if result.Action == keybindings.ActionCopy {
 			// No selection: leave the clipboard alone.
 			if text := activeTab.Terminal.GetGrid().SelectedText(); text != "" {
 				glfw.SetClipboardString(text)
 				a.showToast("Copied to clipboard")
 			} else {
 				a.showToast("Nothing selected")
-			}
-			return
-		case keybindings.ActionPaste:
-			clip := glfw.GetClipboardString()
-			if clip != "" {
-				writePaste(activeTab.Terminal, activeTab, clip)
-				activeTab.Terminal.GetGrid().ResetScrollOffset()
-				a.showToast("Pasted from clipboard")
 			}
 			return
 		}
@@ -593,15 +578,17 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 		// Ctrl+I: insert the preview mouse selection into the shell
 		if mods&glfw.ModControl != 0 && key == glfw.KeyI && a.searchPanel.Mode == searchpanel.ModePreview {
 			if text := a.searchPanel.SelectedPreviewText(); strings.TrimSpace(text) != "" {
-				writePaste(activeTab.Terminal, activeTab, text)
-				a.showToast("Inserted into shell")
+				if pane := activeTab.GetActivePane(); pane != nil {
+					pasteToShell(pane, text)
+					a.showToast("Inserted into shell")
+				}
 			}
 			return
 		}
 
 		// Ctrl+A: send the previewed page (or the mouse selection) to the
 		// AI panel for a summary.
-		if mods&glfw.ModControl != 0 && key == glfw.KeyA && a.searchPanel.Mode == searchpanel.ModePreview {
+		if mods == glfw.ModControl && key == glfw.KeyA && a.searchPanel.Mode == searchpanel.ModePreview {
 			if !a.aiPanel.Enabled {
 				a.showToast("Enable Ollama chat in settings")
 				return
@@ -625,7 +612,7 @@ func (a *App) onKey(w *glfw.Window, key glfw.Key, scancode int, action glfw.Acti
 			if strings.TrimSpace(text) == "" {
 				return
 			}
-			// Swap panels like Leader+A does, then reuse the normal chat path.
+			// Swap panels like the AI shortcut does, then reuse the normal chat path.
 			a.searchPanel.Open = false
 			a.aiPanel.Open = true
 			a.aiPanel.Focused = true
@@ -854,6 +841,10 @@ handleTerminalInput:
 		}
 	}
 
+	pane := activeTab.GetActivePane()
+	if pane == nil {
+		return
+	}
 	appCursor := activeTab.Terminal.AppCursorKeys()
 	result := keybindings.TranslateKey(key, mods, appCursor)
 
@@ -867,26 +858,11 @@ handleTerminalInput:
 		}
 		// Check for Enter key (carriage return)
 		if len(result.Data) == 1 && result.Data[0] == '\r' {
-			line := a.lineBuf.getLine()
-			cmdResult := commands.HandleCommand(line, a.renderer)
-			if cmdResult.Handled {
-				// Echo the command (so it appears in terminal)
-				activeTab.Write([]byte("\r\n"))
-				// Display command output
-				output := strings.ReplaceAll(cmdResult.Output, "\n", "\r\n")
-				activeTab.Terminal.Process([]byte(output))
-				a.lineBuf.clear()
+			if a.handleLocalCommand(&pane.Line, pane.Terminal, pane.Write) {
 				return
 			}
-			a.lineBuf.clear()
-		}
-		// Check for backspace
-		if len(result.Data) == 1 && result.Data[0] == 0x7f {
-			a.lineBuf.backspace()
-		}
-		// Check for Ctrl+C or Ctrl+U (line clear)
-		if len(result.Data) == 1 && (result.Data[0] == 0x03 || result.Data[0] == 0x15) {
-			a.lineBuf.clear()
+		} else {
+			pane.Line.TrackKey(result.Data)
 		}
 		activeTab.Write(result.Data)
 		activeTab.Terminal.GetGrid().ResetScrollOffset()
@@ -920,38 +896,29 @@ handleTerminalInput:
 	case keybindings.ActionPaste:
 		clip := glfw.GetClipboardString()
 		if clip != "" {
-			writePaste(activeTab.Terminal, activeTab, clip)
+			pasteToShell(pane, clip)
 			activeTab.Terminal.GetGrid().ResetScrollOffset()
 			a.showToast("Pasted from clipboard")
 		}
 	case keybindings.ActionNewTab:
-		a.lineBuf.clear()
 		a.tabManager.NewTab()
 	case keybindings.ActionCloseTab:
 		a.tabManager.CloseCurrentTab()
 	case keybindings.ActionNextTab:
-		a.lineBuf.clear()
 		a.tabManager.NextTab()
 	case keybindings.ActionPrevTab:
-		a.lineBuf.clear()
 		a.tabManager.PrevTab()
 	case keybindings.ActionSelectTab:
-		a.lineBuf.clear()
 		a.tabManager.SelectTab(result.Num - 1)
 	case keybindings.ActionSplitVertical:
-		a.lineBuf.clear()
 		activeTab.SplitVertical()
 	case keybindings.ActionSplitHorizontal:
-		a.lineBuf.clear()
 		activeTab.SplitHorizontal()
 	case keybindings.ActionClosePane:
-		a.lineBuf.clear()
 		activeTab.ClosePane()
 	case keybindings.ActionNextPane:
-		a.lineBuf.clear()
 		activeTab.NextPane()
 	case keybindings.ActionPrevPane:
-		a.lineBuf.clear()
 		activeTab.PrevPane()
 	case keybindings.ActionShowHelp:
 		a.showHelp = !a.showHelp
@@ -1019,21 +986,8 @@ func (a *App) onChar(w *glfw.Window, char rune) {
 		return
 	}
 
-	// Find bar: printable runes extend the query and re-run the search.
-	if a.find.open {
-		a.find.query += string(char)
-		a.runFind()
-		return
-	}
-
-	// Handle character input for settings menu
-	if a.settingsMenu.IsOpen() && a.settingsMenu.InputMode() {
-		a.settingsMenu.HandleChar(char)
-		return
-	}
-
-	if a.aiPanel.Open && a.aiPanel.Focused {
-		a.aiPanel.AppendInput(char)
+	if field := a.focusedInput(); field.selected != nil {
+		field.insert(string(char))
 		return
 	}
 
@@ -1047,8 +1001,6 @@ func (a *App) onChar(w *glfw.Window, char rune) {
 			layout := a.searchPanel.Layout(width, height, cellW, cellH)
 			previewVisible := max(layout.VisibleLines-1, 1)
 			switch {
-			case a.searchPanel.FindEditing:
-				a.searchPanel.AppendFind(char)
 			case char == '/':
 				a.searchPanel.StartFind()
 			case a.searchPanel.FindActive && char == 'n':
@@ -1074,8 +1026,9 @@ func (a *App) onChar(w *glfw.Window, char rune) {
 		return
 	}
 
-	// Add character to line buffer
-	a.lineBuf.addChar(char)
+	if pane := activeTab.GetActivePane(); pane != nil {
+		pane.Line.AddChar(char)
+	}
 
 	data := keybindings.TranslateChar(char, a.currentMods)
 	activeTab.Write(data)
@@ -1300,6 +1253,10 @@ func (a *App) onMouseButton(w *glfw.Window, button glfw.MouseButton, action glfw
 				if fx >= layout.PanelX && fx <= layout.PanelX+layout.PanelWidth &&
 					fy >= layout.PanelY && fy <= layout.PanelY+layout.PanelHeight {
 					a.aiPanel.Focused = true
+					if a.handleAIButton(layout, fx, fy) {
+						return
+					}
+					a.aiPanel.InputSelected = false
 					// Check if click is in message area for text selection
 					if fx >= layout.ContentX && fx <= layout.ContentX+layout.ContentWidth &&
 						fy >= layout.MessagesStart && fy <= layout.MessagesEnd {
@@ -1322,6 +1279,8 @@ func (a *App) onMouseButton(w *glfw.Window, button glfw.MouseButton, action glfw
 				if fx >= layout.PanelX && fx <= layout.PanelX+layout.PanelWidth &&
 					fy >= layout.PanelY && fy <= layout.PanelY+layout.PanelHeight {
 					a.searchPanel.Focused = true
+					a.searchPanel.QuerySelected = false
+					a.searchPanel.FindSelected = false
 					// Check if click is in results/preview area
 					if fx >= layout.ContentX && fx <= layout.ContentX+layout.ContentWidth &&
 						fy >= layout.ResultsStart && fy <= layout.ResultsEnd {
@@ -1350,7 +1309,6 @@ func (a *App) onMouseButton(w *glfw.Window, button glfw.MouseButton, action glfw
 			}
 			// Tab bar: click a chip to switch tabs, or the "+" to open a new one.
 			if idx, newTab, hit := a.renderer.HitTestTabBar(a.tabManager, x, y); hit {
-				a.lineBuf.clear()
 				if newTab {
 					a.tabManager.NewTab()
 				} else {
@@ -1568,7 +1526,7 @@ func (a *App) onMouseButton(w *glfw.Window, button glfw.MouseButton, action glfw
 		if clip != "" {
 			// Route through writePaste: strips embedded paste-end markers and
 			// honors bracketed paste, targeting the pane under the cursor.
-			writePaste(pane.Terminal, pane, clip)
+			pasteToShell(pane, clip)
 			g.ResetScrollOffset()
 			a.showToast("Pasted from clipboard")
 		}

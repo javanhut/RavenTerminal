@@ -198,6 +198,7 @@ func (g *Grid) reflow(newCols, newRows int) {
 // putRowCell writes an inflated Cell into a freshly-allocated row, interning its
 // style (the row's blank style at i is released first).
 func (g *Grid) putRowCell(r *Row, i int, c Cell) {
+	r.touch(i + 1)
 	old := r.cells[i].Style
 	var gid uint32
 	if len(c.Combining) > 0 {

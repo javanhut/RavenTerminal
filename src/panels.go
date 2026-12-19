@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/javanhut/RavenTerminal/src/aipanel"
 	"github.com/javanhut/RavenTerminal/src/aitools"
 	"github.com/javanhut/RavenTerminal/src/config"
 	"github.com/javanhut/RavenTerminal/src/ollama"
@@ -97,14 +98,34 @@ func (a *App) startSearch(query string) {
 	a.runSearch(query)
 }
 
-func (a *App) startAIChat(prompt string) {
+func (a *App) handleAIButton(layout aipanel.Layout, x, y float32) bool {
+	switch {
+	case layout.NewChat.Contains(x, y):
+		a.aiPanel.NewChat()
+	case layout.Send.Contains(x, y):
+		a.submitAIInput()
+	default:
+		return false
+	}
+	return true
+}
+
+func (a *App) submitAIInput() {
+	if a.aiPanel.CanSend() && a.startAIChat(a.aiPanel.Input) {
+		a.aiPanel.ClearInput()
+	}
+}
+
+// startAIChat sends prompt and reports whether it was sent. The prompt is not
+// always the draft (a web page can be sent too), so the draft is left alone.
+func (a *App) startAIChat(prompt string) bool {
 	if a.settingsMenu.Config == nil {
 		a.aiPanel.Status = "Missing config"
-		return
+		return false
 	}
 	trimmed := strings.TrimSpace(prompt)
 	if trimmed == "" {
-		return
+		return false
 	}
 
 	cfg := a.settingsMenu.Config.Ollama
@@ -114,15 +135,11 @@ func (a *App) startAIChat(prompt string) {
 
 	a.aiPanel.AddMessage("user", trimmed)
 	a.aiPanel.TrimMessages(maxChatMessages)
-	a.aiPanel.ClearInput()
 	if !a.aiPanel.ModelLoaded {
 		a.aiPanel.Status = "Loading model..."
 	} else {
 		a.aiPanel.Status = "Thinking..."
 	}
-	a.aiPanel.StartLoading()
-	a.aiPanel.RequestID++
-	requestID := a.aiPanel.RequestID
 	needLoad := !a.aiPanel.ModelLoaded
 
 	// History for the API: only the actual conversation. Tool-activity
@@ -161,8 +178,9 @@ func (a *App) startAIChat(prompt string) {
 		timeout = time.Duration(cfg.ExtendedTimeout) * time.Second
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	requestID := a.aiPanel.BeginRequest(cancel)
 	go func(id int, baseURL, model string, messages []ollama.Message, loadModel bool, thinkingEnabled bool, thinkingBudget int, useTools bool, toolCfg aitools.Config) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
 		client := ollama.NewClient(baseURL, model)
@@ -211,6 +229,9 @@ func (a *App) startAIChat(prompt string) {
 		var result ollama.ChatResult
 		var err error
 		for round := 0; ; round++ {
+			if err = ctx.Err(); err != nil {
+				break
+			}
 			result, err = client.ChatStreamWithTools(ctx, messages, toolDefs, onToken, nil)
 			if err != nil && len(toolDefs) > 0 && strings.Contains(strings.ToLower(err.Error()), "does not support tools") {
 				// Model can't do tool calls; degrade to a plain chat
@@ -228,6 +249,9 @@ func (a *App) startAIChat(prompt string) {
 				ToolCalls: result.ToolCalls,
 			})
 			for _, call := range result.ToolCalls {
+				if ctx.Err() != nil {
+					break
+				}
 				name := call.Function.Name
 				a.aiResponses <- aiResponse{id: id, toolNote: name + summarizeToolArgs(call.Function.Arguments)}
 				output, terr := registry.Execute(ctx, name, call.Function.Arguments)
@@ -243,4 +267,5 @@ func (a *App) startAIChat(prompt string) {
 		}
 		a.aiResponses <- aiResponse{id: id, thinking: result.Thinking, err: err, done: true, loaded: loadSuccess}
 	}(requestID, cfg.URL, cfg.Model, messages, needLoad, cfg.ThinkingMode, cfg.ThinkingBudget, toolsEnabled, toolCfg)
+	return true
 }

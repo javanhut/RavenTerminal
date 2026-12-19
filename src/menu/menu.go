@@ -100,10 +100,11 @@ type Menu struct {
 	savedScroll map[MenuState]int
 
 	// Input handling - simplified
-	InputActive bool
-	InputState  InputState
-	InputBuffer string
-	InputLabel  string
+	InputActive   bool
+	InputState    InputState
+	InputSelected bool
+	InputBuffer   string
+	InputLabel    string
 	// InputCursor is the caret position in InputBuffer as a rune index
 	// (0 = before the first rune, len = after the last).
 	InputCursor int
@@ -215,6 +216,7 @@ func (m *Menu) Open() {
 	m.State = MenuMain
 	m.SelectedIndex = 0
 	m.ScrollOffset = 0
+	m.InputSelected = false
 	m.InputActive = false
 	m.InputState = InputNone
 	m.StatusMessage = ""
@@ -228,6 +230,7 @@ func (m *Menu) Open() {
 // Close closes the menu
 func (m *Menu) Close() {
 	m.State = MenuClosed
+	m.InputSelected = false
 	m.InputActive = false
 	m.InputState = InputNone
 	m.StatusMessage = ""
@@ -1108,6 +1111,7 @@ func (m *Menu) handleExportsSelect(item MenuItem) {
 
 // startInput begins input mode with optional initial value
 func (m *Menu) startInput(state InputState, label string) {
+	m.InputSelected = false
 	m.InputActive = true
 	m.InputState = state
 	m.InputLabel = label
@@ -1117,6 +1121,7 @@ func (m *Menu) startInput(state InputState, label string) {
 
 // startInputWithValue begins input mode with an initial value, caret at the end.
 func (m *Menu) startInputWithValue(state InputState, label string, initialValue string) {
+	m.InputSelected = false
 	m.InputActive = true
 	m.InputState = state
 	m.InputLabel = label
@@ -1139,8 +1144,16 @@ func (m *Menu) setInput(rs []rune, cursor int) {
 	m.InputCursor = min(max(cursor, 0), len(rs))
 }
 
+func (m *Menu) ClearInput() {
+	m.InputSelected = false
+	m.setInput(nil, 0)
+}
+
 // insertInput inserts s at the caret and leaves the caret after it.
 func (m *Menu) insertInput(s string) {
+	if m.InputSelected {
+		m.ClearInput()
+	}
 	rs := m.inputRunes()
 	ins := []rune(s)
 	m.setInput(slices.Concat(rs[:m.InputCursor], ins, rs[m.InputCursor:]), m.InputCursor+len(ins))
@@ -1169,6 +1182,10 @@ func (m *Menu) HandlePaste(text string) {
 
 // HandleBackspace deletes the rune before the caret.
 func (m *Menu) HandleBackspace() {
+	if m.InputActive && m.InputSelected {
+		m.ClearInput()
+		return
+	}
 	if !m.InputActive {
 		return
 	}
@@ -1181,6 +1198,7 @@ func (m *Menu) HandleBackspace() {
 
 // MoveInputCursor moves the caret by delta runes (clamped to the buffer).
 func (m *Menu) MoveInputCursor(delta int) {
+	m.InputSelected = false
 	if !m.InputActive {
 		return
 	}
@@ -1210,6 +1228,7 @@ func (m *Menu) inputLineBounds() (start, end int) {
 
 // MoveInputHome puts the caret at the start of its line.
 func (m *Menu) MoveInputHome() {
+	m.InputSelected = false
 	if !m.InputActive {
 		return
 	}
@@ -1218,6 +1237,7 @@ func (m *Menu) MoveInputHome() {
 
 // MoveInputEnd puts the caret at the end of its line.
 func (m *Menu) MoveInputEnd() {
+	m.InputSelected = false
 	if !m.InputActive {
 		return
 	}
@@ -1228,6 +1248,7 @@ func (m *Menu) MoveInputEnd() {
 // the column where the target line is long enough. It reports false when there
 // is no line that way, so callers can fall back to another binding.
 func (m *Menu) MoveInputLine(delta int) bool {
+	m.InputSelected = false
 	if !m.InputActive {
 		return false
 	}
@@ -1285,6 +1306,7 @@ func (m *Menu) HandleEnter() bool {
 	}
 
 	value := m.InputBuffer
+	m.InputSelected = false
 	m.InputActive = false
 	m.debugf("input enter state=%s input_state=%s value=%q", m.stateName(), m.inputStateName(), value)
 
@@ -1463,6 +1485,7 @@ func (m *Menu) HandleEnter() bool {
 // HandleEscape handles escape key
 func (m *Menu) HandleEscape() {
 	if m.InputActive {
+		m.InputSelected = false
 		m.InputActive = false
 		m.InputState = InputNone
 		m.InputBuffer = ""
@@ -1490,6 +1513,10 @@ func (m *Menu) HandleEscape() {
 // HandleDelete deletes the rune under the caret while editing, and otherwise
 // starts the confirm-delete flow for the selected item.
 func (m *Menu) HandleDelete() {
+	if m.InputActive && m.InputSelected {
+		m.ClearInput()
+		return
+	}
 	if m.InputActive {
 		rs := m.inputRunes()
 		if m.InputCursor < len(rs) {
